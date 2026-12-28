@@ -121,6 +121,44 @@ static void PCD_Encode_Lossles_LZ4(benchmark::State& state) {
   PCD_Encode_Impl(state, cloud, info);
 }
 
+static void PCD_Decode_Lossles_ZST(benchmark::State& state) {
+  const auto cloud = loadCloud();
+  auto info = defaultEncodingInfo(cloud);
+  info.encoding_opt = Cloudini::EncodingOptions::LOSSLESS;
+  info.compression_opt = Cloudini::CompressionOption::ZSTD;
+  PCD_Decode_Impl(state, cloud, info);
+}
+
+static void PCD_Decode_Lossles_LZ4(benchmark::State& state) {
+  const auto cloud = loadCloud();
+  auto info = defaultEncodingInfo(cloud);
+  info.encoding_opt = Cloudini::EncodingOptions::LOSSLESS;
+  info.compression_opt = Cloudini::CompressionOption::LZ4;
+  PCD_Decode_Impl(state, cloud, info);
+}
+
+// v3 XOR baseline: force info.version = 3 so the encoder picks FieldEncoderFloat_XOR
+// (raw 4 bytes per float) instead of the v4 Gorilla bit-packed variant. Not a full
+// round-trip (the header's magic still advertises v4), just a stage-1+2 compression
+// measurement for comparison.
+static void PCD_Encode_LosslesXOR_v3_ZST(benchmark::State& state) {
+  const auto cloud = loadCloud();
+  auto info = defaultEncodingInfo(cloud);
+  info.encoding_opt = Cloudini::EncodingOptions::LOSSLESS;
+  info.compression_opt = Cloudini::CompressionOption::ZSTD;
+  info.version = 3;
+  PCD_Encode_Impl(state, cloud, info);
+}
+
+static void PCD_Encode_LosslesXOR_v3_LZ4(benchmark::State& state) {
+  const auto cloud = loadCloud();
+  auto info = defaultEncodingInfo(cloud);
+  info.encoding_opt = Cloudini::EncodingOptions::LOSSLESS;
+  info.compression_opt = Cloudini::CompressionOption::LZ4;
+  info.version = 3;
+  PCD_Encode_Impl(state, cloud, info);
+}
+
 //------------------------------------------------------------------------------------------
 static void PCD_Encode_Lossy_LZ4(benchmark::State& state) {
   const auto cloud = loadCloud();
@@ -173,11 +211,11 @@ static void PCD_Decode_LZ4_only(benchmark::State& state) {
 }
 
 //------------------------------------------------------------------------------------------
-
 #ifdef DRACO_FOUND
 
 static void PCD_Encode_Draco(benchmark::State& state) {
   const auto cloud = loadCloud();
+  auto encoding_info = defaultEncodingInfo(cloud);
   // Create Draco point cloud
   draco::PointCloudBuilder builder;
   builder.Start(cloud.size());
@@ -185,12 +223,11 @@ static void PCD_Encode_Draco(benchmark::State& state) {
   const int pos_att_id = builder.AddAttribute(draco::GeometryAttribute::POSITION, 3, draco::DT_FLOAT32);
   const int intensity_att_id = builder.AddAttribute(draco::GeometryAttribute::GENERIC, 1, draco::DT_FLOAT32);
 
-  // Add points to the point cloud
-  for (draco::PointIndex i(0); i < cloud.size(); ++i) {
-    const auto& point = cloud.points[i.value()];
-    builder.SetAttributeValueForPoint(pos_att_id, i, &point.x);
-    builder.SetAttributeValueForPoint(intensity_att_id, i, &point.intensity);
-  }
+  const auto stride = encoding_info.point_step;
+  const auto* points_data = cloud.points.data();
+
+  builder.SetAttributeValuesForAllPoints(pos_att_id, points_data, stride);
+  builder.SetAttributeValuesForAllPoints(intensity_att_id, points_data + encoding_info.fields.at(3).offset, stride);
 
   std::unique_ptr<draco::PointCloud> draco_pc = builder.Finalize(false);
   if (!draco_pc) {
@@ -220,6 +257,10 @@ static void PCD_Encode_Draco(benchmark::State& state) {
 
 BENCHMARK(PCD_Encode_Lossy_ZST);
 BENCHMARK(PCD_Encode_Lossy_LZ4);
+BENCHMARK(PCD_Encode_Lossles_ZST);
+BENCHMARK(PCD_Encode_Lossles_LZ4);
+BENCHMARK(PCD_Encode_LosslesXOR_v3_ZST);
+BENCHMARK(PCD_Encode_LosslesXOR_v3_LZ4);
 BENCHMARK(PCD_Encode_ZSTD_only);
 BENCHMARK(PCD_Encode_LZ4_only);
 
@@ -229,6 +270,8 @@ BENCHMARK(PCD_Encode_Draco);
 
 BENCHMARK(PCD_Decode_Lossy_ZST);
 BENCHMARK(PCD_Decode_Lossy_LZ4);
+BENCHMARK(PCD_Decode_Lossles_ZST);
+BENCHMARK(PCD_Decode_Lossles_LZ4);
 BENCHMARK(PCD_Decode_ZSTD_only);
 BENCHMARK(PCD_Decode_LZ4_only);
 

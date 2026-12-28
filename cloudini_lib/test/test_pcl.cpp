@@ -19,6 +19,8 @@
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 
+#include <sstream>
+
 #include "cloudini_lib/cloudini.hpp"
 #include "cloudini_lib/pcl_conversion.hpp"
 #include "data_path.hpp"
@@ -129,4 +131,129 @@ TEST(Cloudini, PCL_Conversion) {
       ASSERT_NEAR(cloud.points[i].z, cloud_out.points[i].z, tolerance) << "i:" << i;
     }
   }
+}
+
+// The files written by PCL start with a comment line.
+TEST(Cloudini, PCD_HeaderFieldTypes) {
+  std::istringstream pcd(
+      "# .PCD v0.7 - Point Cloud Data file format\n"
+      "VERSION 0.7\n"
+      "FIELDS x d i8 i64 u64\n"
+      "SIZE 4 8 1 8 8\n"
+      "TYPE F F I I U\n"
+      "COUNT 1 1 1 1 1\n"
+      "WIDTH 1\n"
+      "HEIGHT 1\n"
+      "DATA ascii\n"
+      "0 0 0 0 0\n");
+  const auto types = ReadEncodingInfoFromPCD(pcd);
+  ASSERT_EQ(types.size(), 5u);
+  EXPECT_EQ(types.at("x"), FieldType::FLOAT32);
+  EXPECT_EQ(types.at("d"), FieldType::FLOAT64);
+  EXPECT_EQ(types.at("i8"), FieldType::INT8);
+  EXPECT_EQ(types.at("i64"), FieldType::INT64);
+  EXPECT_EQ(types.at("u64"), FieldType::UINT64);
+}
+
+// 64-bit integers, e.g. a timestamp in nanoseconds
+// pcl::PointCloud<PointT>, also decoded to a point type that is not the one of the encoded cloud
+TEST(Cloudini, PCL_PointTypesRoundTrip) {
+  pcl::PointCloud<pcl::PointXYZI> cloud;
+  for (int i = 0; i < 1000; ++i) {
+    pcl::PointXYZI point;
+    point.x = static_cast<float>(i);  // integers: exact also with a resolution
+    point.y = static_cast<float>(2 * i);
+    point.z = static_cast<float>(-i - 1);
+    point.intensity = static_cast<float>(i % 200);
+    cloud.push_back(point);
+  }
+  std::vector<uint8_t> serialized;
+  PCLPointCloudEncode(cloud, serialized, 1.0);
+
+  pcl::PointCloud<pcl::PointXYZI> same_type;
+  PCLPointCloudDecode(serialized, same_type);
+  pcl::PointCloud<pcl::PointXYZ> other_type;
+  PCLPointCloudDecode(serialized, other_type);
+
+  ASSERT_EQ(same_type.size(), cloud.size());
+  ASSERT_EQ(other_type.size(), cloud.size());
+  for (size_t i = 0; i < cloud.size(); ++i) {
+    ASSERT_EQ(same_type[i].getVector3fMap(), cloud[i].getVector3fMap()) << "point " << i;
+    ASSERT_EQ(same_type[i].intensity, cloud[i].intensity) << "point " << i;
+    ASSERT_EQ(other_type[i].getVector3fMap(), cloud[i].getVector3fMap()) << "point " << i;
+  }
+}
+
+TEST(Cloudini, PCL_Int64FieldsRoundTrip) {
+  constexpr size_t kNumPoints = 100;
+  pcl::PCLPointCloud2 cloud;
+  cloud.width = kNumPoints;
+  cloud.height = 1;
+  cloud.point_step = 28;
+  cloud.row_step = cloud.width * cloud.point_step;
+  auto add_field = [&cloud](const char* name, uint32_t offset, FieldType type) {
+    pcl::PCLPointField field;
+    field.name = name;
+    field.offset = offset;
+    field.datatype = static_cast<uint8_t>(type);
+    field.count = 1;
+    cloud.fields.push_back(field);
+  };
+  add_field("x", 0, FieldType::FLOAT32);
+  add_field("y", 4, FieldType::FLOAT32);
+  add_field("z", 8, FieldType::FLOAT32);
+  add_field("stamp", 12, FieldType::UINT64);
+  add_field("delta", 20, FieldType::INT64);
+  cloud.data.resize(cloud.row_step);
+  for (size_t i = 0; i < kNumPoints; ++i) {
+    uint8_t* point = cloud.data.data() + i * cloud.point_step;
+    const float xyz[3] = {static_cast<float>(i), 1.0f, 2.0f};
+    const uint64_t stamp = 1700000000000000001ULL + i * 1000;
+    const int64_t delta = -5000000000LL * static_cast<int64_t>(i);
+    memcpy(point, xyz, sizeof(xyz));
+    memcpy(point + 12, &stamp, sizeof(stamp));
+    memcpy(point + 20, &delta, sizeof(delta));
+  }
+
+  std::vector<uint8_t> serialized;
+  PCLPointCloudEncode(cloud, serialized, 0.001);
+  pcl::PCLPointCloud2 decoded;
+  PCLPointCloudDecode(serialized, decoded);
+
+  ASSERT_EQ(decoded.fields.size(), cloud.fields.size());
+  for (size_t i = 0; i < cloud.fields.size(); ++i) {
+    EXPECT_EQ(decoded.fields[i].datatype, cloud.fields[i].datatype);
+  }
+  // x, y, z are integers, so they are exact too
+  EXPECT_EQ(decoded.data, cloud.data);
+}
+
+TEST(Cloudini, PCL_ArrayFieldsRoundTrip) {
+  pcl::PCLPointCloud2 cloud;
+  cloud.width = 100;
+  cloud.height = 1;
+  cloud.point_step = 33 * sizeof(float);
+  cloud.row_step = cloud.width * cloud.point_step;
+  pcl::PCLPointField field;
+  field.name = "fpfh";
+  field.offset = 0;
+  field.datatype = pcl::PCLPointField::FLOAT32;
+  field.count = 33;
+  cloud.fields.push_back(field);
+  std::vector<float> values(cloud.width * field.count);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<float>(i % 101);  // integers: exact also with a resolution
+  }
+  cloud.data.resize(cloud.row_step);
+  memcpy(cloud.data.data(), values.data(), cloud.data.size());
+
+  std::vector<uint8_t> serialized;
+  PCLPointCloudEncode(cloud, serialized, 0.001);
+  pcl::PCLPointCloud2 decoded;
+  PCLPointCloudDecode(serialized, decoded);
+
+  ASSERT_EQ(decoded.fields.size(), 1u);
+  EXPECT_EQ(decoded.fields[0].name, "fpfh");
+  EXPECT_EQ(decoded.fields[0].count, 33u);
+  EXPECT_EQ(decoded.data, cloud.data);
 }

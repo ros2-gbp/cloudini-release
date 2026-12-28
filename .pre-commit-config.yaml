@@ -6,6 +6,7 @@ repos:
     rev: v4.5.0
     hooks:
       - id: check-added-large-files
+        args: ['--maxkb=1024']
       - id: check-ast
       - id: check-case-conflict
       - id: check-merge-conflict
@@ -27,4 +28,5 @@ repos:
     hooks:
       - id: clang-format
         types_or: [c++, c]
+        exclude: ^cloudini_lib/include/cloudini_lib/contrib/
         args: ['-fallback-style=none', '-i']

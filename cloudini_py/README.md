@@ -1,11 +1,11 @@
-# Cloudini Python Decoder
+# Cloudini Python Decoder and Encoder
 
-Python decoder for Cloudini-compressed point clouds that uses WebAssembly (via wasmtime) and outputs structured NumPy arrays with named fields.
+Python decoder and encoder for Cloudini-compressed point clouds that uses WebAssembly (via wasmtime) and outputs structured NumPy arrays with named fields.
 
 ## Features
 
 ✅ **Structured NumPy Arrays**: Returns point clouds with named fields (x, y, z, intensity, etc.)
-✅ **Efficient Memory Management**: Pre-allocated 32MB output buffer for optimal performance
+✅ **Efficient Memory Management**: The output buffer is reused between messages and grows to the largest cloud
 ✅ **Type-Safe**: Automatic mapping from Cloudini types to NumPy dtypes
 ✅ **Handles Complex Layouts**: Supports non-contiguous field offsets
 ✅ **Reusable Decoder**: Single instance can decode multiple messages
@@ -14,6 +14,7 @@ Python decoder for Cloudini-compressed point clouds that uses WebAssembly (via w
 ## File Structure
 
 - **`cloudini_decoder.py`**: Reusable `CloudiniDecoder` class for decoding CompressedPointCloud2 DDS messages
+- **`cloudini_encoder.py`**: `CloudiniEncoder` class (a `CloudiniDecoder` that also encodes): structured NumPy array to a Cloudini payload
 - **`decode_mcap.py`**: Command-line tool for decoding from MCAP files with statistics
 - **`requirements.txt`**: Python dependencies (wasmtime, mcap, numpy)
 - **`IMPLEMENTATION_NOTES.md`**: Technical documentation and architecture details
@@ -132,6 +133,37 @@ for msg in message_stream:
     # Process point_cloud...
 ```
 
+### Encoding
+
+`CloudiniEncoder` encodes a structured NumPy array (one named field per PointCloud2 field, as the
+decoder returns) into a Cloudini payload: the content of a `.cldn` file, or the `data` field of a
+`point_cloud_interfaces/msg/CompressedPointCloud2`.
+
+```python
+from cloudini_encoder import CloudiniEncoder
+import numpy as np
+
+encoder = CloudiniEncoder("cloudini_wasm.wasm")
+
+points = np.zeros(1000, dtype=[('x', '<f4'), ('y', '<f4'), ('z', '<f4'), ('intensity', '<f4')])
+# ... fill points ...
+
+# FLOAT32 fields are quantized to `resolution` (lossy: within resolution / 2); other types,
+# and packed colors such as 'rgb', are lossless. Integer-valued floats are stored exactly.
+payload = encoder.encode(points, resolution=0.001, field_resolutions={'intensity': 0.1})
+open("lidar.cldn", "wb").write(payload)
+
+# A 2D array is an organized cloud (height, width). version=5 writes for readers on 1.3.1 or earlier.
+# lidar_model=1 (or 2, with a `range` field) makes clouds of spinning lidars smaller, for readers newer than 1.5.1.
+decoded, header = encoder.decode_data(payload)  # CloudiniEncoder is a CloudiniDecoder too
+```
+
+Each call of `encode` builds a new encoder, so with `lidar_model` the model is fitted again for every cloud. The fit
+takes 7 to 45 ms per cloud on the tested sensors (native build). Here the option suits offline conversion.
+
+`python cloudini_encoder.py cloudini_wasm.wasm` runs a round-trip self-check. Clouds of a few
+points, whose encoding is larger than their raw size, are not supported.
+
 ### Output Format
 
 The decoder returns a tuple of `(point_cloud, header)`:
@@ -186,7 +218,6 @@ Return (point_cloud, header)
    - Load WASM module using wasmtime
    - Configure WASI (stdin/stdout/stderr)
    - Create stub functions for C++ runtime imports
-   - Pre-allocate 32MB output buffer for efficiency
 
 2. **Header Extraction**:
    - Call `cldn_GetHeaderAsYAMLFromDDS` on compressed message
@@ -194,7 +225,7 @@ Return (point_cloud, header)
    - Build field metadata dictionary
 
 3. **Decompression**:
-   - Call `cldn_DecodeCompressedMessage` with pre-allocated buffer
+   - Call `cldn_DecodeCompressedMessage` with an output buffer sized from the header
    - Decompress and decode point cloud data
    - Extract raw bytes from PointCloud2 DDS message
 
@@ -214,6 +245,8 @@ Return (point_cloud, header)
 - `INT8` → `np.int8`
 - `INT16` → `np.int16`
 - `INT32` → `np.int32`
+- `UINT64` → `np.uint64`
+- `INT64` → `np.int64`
 
 ## Performance
 
@@ -228,14 +261,14 @@ Tested on real-world MCAP files:
 
 ### Optimizations
 
-- **Pre-allocated buffer**: 32MB output buffer allocated once at initialization
+- **Reused buffer**: the output buffer is allocated again only when a cloud is larger than the previous ones
 - **Zero-copy reads**: Direct memory access from WASM to Python
 - **Reusable decoder**: Single instance processes unlimited messages
 - **Efficient structured arrays**: No data duplication for field access
 
 ### Memory Usage
 
-- **WASM heap**: ~32-40 MB (includes pre-allocated output buffer)
+- **WASM heap**: grows with the largest cloud decoded
 - **Per message**: Minimal additional allocation (input buffer only)
 - **NumPy array**: Point step × number of points (1-5 MB typical)
 
@@ -271,10 +304,8 @@ pip install -r requirements.txt
 RuntimeError: Failed to allocate memory
 ```
 
-**Solution**: The decoder pre-allocates 32MB. For larger point clouds, edit `cloudini_decoder.py` line 123:
-```python
-self.output_ptr = self.allocate(64 * 1024 * 1024)  # Increase to 64MB
-```
+The memory of the WASM module is limited to 512 MB (`MAXIMUM_MEMORY` in `cloudini_lib/CMakeLists.txt`), for the
+message and the decoded cloud together. Raise the limit and build the module again, or decode with the C++ library.
 
 ### Decoding failures
 
