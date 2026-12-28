@@ -61,7 +61,7 @@ void McapCutter::cut(
 
   for (const auto& [channel_id, channel_ptr] : reader->channels()) {
     const auto& schema_ptr = reader->schema(channel_ptr->schemaId);
-    if (schema_ptr->name == pointcloud_schema_name) {
+    if (schema_ptr && schema_ptr->name == pointcloud_schema_name) {
       pointcloud_channels.push_back({channel_id, channel_ptr->topic});
       std::cout << "Found PointCloud2 topic: " << channel_ptr->topic << std::endl;
     }
@@ -92,14 +92,20 @@ void McapCutter::cut(
   // Create channels for each topic
   std::map<mcap::ChannelId, mcap::ChannelId> old_to_new_channel_id;
   for (const auto& [old_channel_id, topic_name] : pointcloud_channels) {
-    mcap::Channel new_channel(topic_name, "cdr", pointcloud_schema.id);
+    // The metadata has the QoS of the topic (offered_qos_profiles)
+    const auto& metadata = reader->channel(old_channel_id)->metadata;
+    mcap::Channel new_channel(topic_name, "cdr", pointcloud_schema.id, metadata);
     writer.addChannel(new_channel);
     old_to_new_channel_id[old_channel_id] = new_channel.id;
   }
 
   // Process messages
   mcap::ReadMessageOptions reader_options;
-  mcap::ProblemCallback problem = [](const mcap::Status&) {};
+  // The reader skips what it cannot read, e.g. a corrupted chunk with all its messages
+  mcap::ProblemCallback problem = [](const mcap::Status& status) {
+    std::cerr << "Warning: part of the input file cannot be read, its messages are lost: " << status.message
+              << std::endl;
+  };
 
   std::unordered_map<mcap::ChannelId, int> message_counts;
   int total_messages_written = 0;
@@ -155,7 +161,13 @@ int main(int argc, char** argv) {
       "o,output", "Output MCAP file", cxxopts::value<std::string>())(
       "n,max-messages", "Maximum messages per channel", cxxopts::value<int>()->default_value("1000"));
 
-  auto parse_result = options.parse(argc, argv);
+  cxxopts::ParseResult parse_result;
+  try {
+    parse_result = options.parse(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "Argument error: " << e.what() << std::endl;
+    return 1;
+  }
 
   if (parse_result.count("help")) {
     std::cout << options.help() << std::endl;
@@ -188,6 +200,13 @@ int main(int argc, char** argv) {
 
   if (std::filesystem::path(output_filename).extension() != ".mcap") {
     output_filename += ".mcap";
+  }
+
+  // The input is read while the output is written: with the same file, the clouds would be lost
+  std::error_code same_file_error;  // set when a file does not exist
+  if (std::filesystem::equivalent(input_file, output_filename, same_file_error)) {
+    std::cerr << "Error: the output is the same file as the input: " << output_filename << std::endl;
+    return 1;
   }
 
   int max_messages = parse_result["max-messages"].as<int>();
