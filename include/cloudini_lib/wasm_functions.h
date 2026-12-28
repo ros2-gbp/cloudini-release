@@ -32,7 +32,8 @@ extern "C" {
 // retrieves a YAML representation of Cloudini::EncodingInfo
 uint32_t cldn_GetHeaderAsYAML(uintptr_t encoded_data_ptr, uint32_t encoded_data_size, uintptr_t output_yaml_ptr);
 
-// function to use when the input is a raw DDS message containing "point_cloud_interfaces/CompressedPointCloud2"
+// function to use when the input is a raw DDS message containing "point_cloud_interfaces/CompressedPointCloud2".
+// An empty cloud has no payload: its header is made from the fields of the message.
 uint32_t cldn_GetHeaderAsYAMLFromDDS(uintptr_t raw_dds_msg, uint32_t dds_msg_size, uintptr_t output_yaml_ptr);
 
 // Performs a full compression of the point cloud data, but return only the size of the
@@ -40,8 +41,29 @@ uint32_t cldn_GetHeaderAsYAMLFromDDS(uintptr_t raw_dds_msg, uint32_t dds_msg_siz
 WASM_EXPORT uint32_t cldn_ComputeCompressedSize(uintptr_t dds_msg_ptr, uint32_t dds_msg_size, float resolution);
 
 // Preview the size of the decompressed point cloud data, needed to allocate memory in advance.
-// No actual decompression is performed.
+// No actual decompression is performed. The input is a serialized DDS message containing
+// "point_cloud_interfaces/CompressedPointCloud2"; for a bare Cloudini buffer use cldn_GetDecodedDataSize.
 WASM_EXPORT uint32_t cldn_GetDecompressedSize(uintptr_t encoded_msg_ptr, uint32_t encoded_msg_size);
+
+/**
+ * @brief Reads the header of a bare Cloudini buffer (what cldn_DecodeCompressedData takes), without decoding the
+ * points.
+ *
+ * @param encoded_data_ptr pointer to the Cloudini buffer.
+ * @param encoded_data_size size of the Cloudini buffer.
+ * @param out_info pointer to 4 uint32_t, written with {width, height, point_step, number of fields}.
+ * @return 1 on success; 0 when the header does not parse, and then out_info is left untouched. (The wasmtime build,
+ * cloudini_wasm, disables exception catching: there a header that does not parse traps instead.)
+ */
+WASM_EXPORT uint32_t cldn_GetDataInfo(uintptr_t encoded_data_ptr, uint32_t encoded_data_size, uintptr_t out_info);
+
+/**
+ * @brief Size of the output buffer cldn_DecodeCompressedData needs for a bare Cloudini buffer: width * height *
+ * point_step. Reads only the header.
+ *
+ * @return The size in bytes, or 0 when the header does not parse or the size does not fit in 32 bits.
+ */
+WASM_EXPORT uint32_t cldn_GetDecodedDataSize(uintptr_t encoded_data_ptr, uint32_t encoded_data_size);
 
 /**
  * @brief Given the a serialized DDS message containing "point_cloud_interfaces/CompressedPointCloud2",
@@ -90,4 +112,13 @@ WASM_EXPORT uint32_t cldn_EncodePointcloudMessage(
  */
 WASM_EXPORT uint32_t cldn_EncodePointcloudData(
     const char* header_as_yaml, const uintptr_t pc_data_ptr, uint32_t pc_data_size, uintptr_t output_data_ptr);
+
+/**
+ * @brief The level of the lidar model, for spinning lidars, in all the next calls of cldn_EncodePointcloudMessage,
+ * cldn_EncodePointcloudData and cldn_ComputeCompressedSize: 0 (off, the default), 1 or 2. See
+ * PointcloudEncoder::setLidarModel. With 1 or 2 the output is version 7, which modules up to 1.5.1 do not decode. It
+ * has no effect on clouds encoded as version 5 or older.
+ * @return 1, or 0 when there is no such level: then the level does not change.
+ */
+WASM_EXPORT uint32_t cldn_SetLidarModel(uint32_t level);
 }
