@@ -16,6 +16,7 @@
 
 #include "mcap_converter.hpp"
 
+#include <cmath>
 #include <iterator>
 #include <set>
 #include <stdexcept>
@@ -27,6 +28,13 @@
 #include <mcap/reader.hpp>
 #include <mcap/types.hpp>
 #include <mcap/writer.hpp>
+
+namespace {
+// The reader skips what it cannot read, e.g. a corrupted chunk with all its messages
+void reportReadProblem(const mcap::Status& status) {
+  std::cerr << "Warning: part of the input file cannot be read, its messages are lost: " << status.message << std::endl;
+}
+}  // namespace
 
 McapConverter::TopicsMap McapConverter::open(std::filesystem::path file_in) {
   input_stream_.open(file_in);
@@ -47,6 +55,9 @@ McapConverter::TopicsMap McapConverter::open(std::filesystem::path file_in) {
 
   for (const auto& [channel_id, channel_ptr] : reader_->channels()) {
     const auto& schema_ptr = reader_->schema(channel_ptr->schemaId);
+    if (!schema_ptr) {
+      continue;  // schema id 0: a channel without schema, e.g. JSON messages
+    }
     if (schema_ptr->name == pointcloud_schema_name || schema_ptr->name == compressed_schema_name) {
       topics[channel_ptr->topic] = schema_ptr->name;
     }
@@ -98,9 +109,27 @@ void McapConverter::duplicateSchemasAndChannels(
     old_to_new_schema_id_.insert({schema_id, new_schema.id});
   }
 
+  // The channels that are copied without decoding keep the CompressedPointCloud2 schema
+  std::map<mcap::SchemaId, mcap::SchemaId> unchanged_schema_id;
+  for (const auto& channel_id : other_format_channels_) {
+    const auto schema_id = old_channels.at(channel_id)->schemaId;
+    if (!unchanged_schema_id.contains(schema_id)) {
+      const auto& schema_ptr = old_schemas.at(schema_id);
+      mcap::Schema schema(schema_ptr->name, schema_ptr->encoding, schema_ptr->data);
+      writer.addSchema(schema);
+      unchanged_schema_id.insert({schema_id, schema.id});
+    }
+  }
+
   for (const auto& channel_id : ordered_channels_id) {
     const auto channel_ptr = old_channels.at(channel_id);
-    auto new_schema_id = old_to_new_schema_id_.at(channel_ptr->schemaId);
+    // schema id 0 means that the channel has no schema
+    mcap::SchemaId new_schema_id = 0;
+    if (other_format_channels_.contains(channel_id)) {
+      new_schema_id = unchanged_schema_id.at(channel_ptr->schemaId);
+    } else if (channel_ptr->schemaId != 0) {
+      new_schema_id = old_to_new_schema_id_.at(channel_ptr->schemaId);
+    }
     // Preserve the channel metadata (e.g. ROS2 offered_qos_profiles); the mcap::Channel
     // constructor defaults metadata to empty, which would silently drop the QoS profiles.
     mcap::Channel new_channel(channel_ptr->topic, channel_ptr->messageEncoding, new_schema_id, channel_ptr->metadata);
@@ -125,6 +154,81 @@ void McapConverter::duplicateSchemasAndChannels(
       throw std::runtime_error("Error copying MCAP metadata: " + status.message);
     }
   }
+
+  // copy the attachments too
+  for (const auto& [attachment_name, attachment_index] : reader_->attachmentIndexes()) {
+    mcap::Record mcap_record;
+    auto status = mcap::McapReader::ReadRecord(*data_source_, attachment_index.offset, &mcap_record);
+    if (!status.ok()) {
+      throw std::runtime_error("Error reading MCAP attachment record: " + status.message);
+    }
+    mcap::Attachment mcap_attachment;
+    status = mcap::McapReader::ParseAttachment(mcap_record, &mcap_attachment);
+    if (!status.ok()) {
+      throw std::runtime_error("Error parsing MCAP attachment record: " + status.message);
+    }
+    status = writer.write(mcap_attachment);
+    if (!status.ok()) {
+      throw std::runtime_error("Error copying MCAP attachment: " + status.message);
+    }
+  }
+}
+
+void McapConverter::findOtherFormats() {
+  other_format_channels_.clear();
+  other_format_topics_.clear();
+  decoded_topics_.clear();
+
+  // The search below would read the whole file for a channel without messages. The counts are optional: an empty
+  // map means that they are not available.
+  const auto& statistics = reader_->statistics();
+  const auto is_unused = [&statistics](mcap::ChannelId channel_id) {
+    if (!statistics || statistics->channelMessageCounts.empty()) {
+      return false;
+    }
+    const auto it = statistics->channelMessageCounts.find(channel_id);
+    return it == statistics->channelMessageCounts.end() || it->second == 0;
+  };
+
+  std::set<mcap::ChannelId> pending;
+  std::set<std::string, std::less<>> pending_topics;
+  for (const auto& [channel_id, channel_ptr] : reader_->channels()) {
+    const auto schema_ptr = reader_->schema(channel_ptr->schemaId);
+    if (schema_ptr && schema_ptr->name == compressed_schema_name && !is_unused(channel_id)) {
+      pending.insert(channel_id);
+      pending_topics.insert(channel_ptr->topic);
+    }
+  }
+  if (pending.empty()) {
+    return;
+  }
+
+  mcap::ReadMessageOptions reader_options;
+  reader_options.topicFilter = [&pending_topics](std::string_view topic) { return pending_topics.contains(topic); };
+  mcap::ProblemCallback problem = [](const mcap::Status&) {};
+
+  for (const auto& msg : reader_->readMessages(problem, reader_options)) {
+    if (!pending.contains(msg.channel->id)) {
+      continue;
+    }
+    const auto pc_info = cloudini_ros::getDeserializedPointCloudMessage(
+        Cloudini::ConstBufferView(msg.message.data, msg.message.dataSize));
+    if (pc_info.data.empty()) {
+      continue;  // an empty cloud: the next message tells the format
+    }
+    // The payload tells the format: publishers do not always fill the field "format" of the message
+    constexpr size_t magic_size = Cloudini::kMagicHeaderLength;
+    if (pc_info.data.size() < magic_size || memcmp(pc_info.data.data(), Cloudini::kMagicHeader, magic_size) != 0) {
+      other_format_channels_.insert(msg.channel->id);
+      other_format_topics_.insert(msg.channel->topic);
+    } else {
+      decoded_topics_.insert(msg.channel->topic);
+    }
+    pending.erase(msg.channel->id);
+    if (pending.empty()) {
+      break;
+    }
+  }
 }
 
 mcap::Compression toMcapCompression(Cloudini::CompressionOption compression) {
@@ -141,10 +245,10 @@ mcap::Compression toMcapCompression(Cloudini::CompressionOption compression) {
 }
 //------------------------------------------------------
 void McapConverter::setEncodingVersion(int version) {
-  if (version < Cloudini::kMinEncodingVersion || version > Cloudini::kMaxEncodingVersion) {
+  if (version < Cloudini::kMinEncodingVersion || version > Cloudini::kEncodingVersion) {
     throw std::runtime_error(
         "Unsupported encoding version " + std::to_string(version) + " (" +
-        std::to_string(Cloudini::kMinEncodingVersion) + " to " + std::to_string(Cloudini::kMaxEncodingVersion) + ")");
+        std::to_string(Cloudini::kMinEncodingVersion) + " to " + std::to_string(Cloudini::kEncodingVersion) + ")");
   }
   encoding_version_ = static_cast<uint8_t>(version);
 }
@@ -173,20 +277,23 @@ void McapConverter::encodePointClouds(
     throw std::runtime_error("Error opening MCAP file for writing: " + status.message);
   }
 
+  other_format_channels_.clear();  // every CompressedPointCloud2 is copied as it is
+  other_format_topics_.clear();
   duplicateSchemasAndChannels(*reader_, writer, true);
 
   mcap::ReadMessageOptions reader_options;
-  mcap::ProblemCallback problem = [](const mcap::Status&) {};
+  mcap::ProblemCallback problem = reportReadProblem;
 
   std::vector<uint8_t> compressed_dds_msg;
   // one encoder per channel, reused across its messages
   std::map<uint16_t, Cloudini::PointcloudEncoderCache> encoders;
+  std::map<uint16_t, cloudini_ros::VizPreprocessingState> viz_states;
 
   for (const auto& msg : reader_->readMessages(problem, reader_options)) {
     mcap::Message new_msg = msg.message;
     new_msg.channelId = old_to_new_channel_id_.at(msg.channel->id);
     // default case (not a point cloud)
-    if (msg.schema->name != pointcloud_schema_name) {
+    if (!msg.schema || msg.schema->name != pointcloud_schema_name) {
       auto status = writer.write(new_msg);
       if (!status.ok()) {
         throw std::runtime_error("Error writing message to MCAP file: " + status.message);
@@ -203,12 +310,22 @@ void McapConverter::encodePointClouds(
     // Remove first all fields that have resolution 0.0 in the profile
     cloudini_ros::applyResolutionProfile(profile_resolutions_, pc_info.fields, default_resolution);
 
-    // Visualization-oriented lossy preprocessing: drop NaN, voxel-dedupe,
-    // 1µs FLOAT64. Applied after applyResolutionProfile so xyz fields have
+    // Visualization-oriented lossy preprocessing: drop NaN and voxel-dedupe
+    // (if the encoded cloud gets smaller), 1µs FLOAT64. Applied after applyResolutionProfile so xyz fields have
     // their resolutions set (used for the dedup voxel size). Modifies
-    // pc_info in place; sets pc_info.owned_data with the new bytes.
+    // pc_info in place.
     if (viz_lossy) {
-      cloudini_ros::applyVizLossyPreprocessing(pc_info);
+      auto& viz_state = viz_states[msg.channel->id];
+      viz_state.encoding_version = encoding_version_;
+      viz_state.refine_resolutions = refine_resolutions_;
+      viz_state.lidar_model = lidar_model_ ? 2 : 0;
+      const bool dropped_before = viz_state.drop_points;
+      cloudini_ros::applyVizLossyPreprocessing(pc_info, &viz_state);
+      if (viz_state.drop_points != dropped_before) {
+        // another kind of cloud from here on: the encoder would keep what it chose for the other kind until its
+        // next probe
+        encoders.erase(msg.channel->id);
+      }
     }
 
     auto encoding_info = cloudini_ros::toEncodingInfo(pc_info);
@@ -216,10 +333,12 @@ void McapConverter::encodePointClouds(
     // no need to do ZSTD compression twice
     if (mcap_writer_compression == Cloudini::CompressionOption::ZSTD) {
       encoding_info.compression_opt = Cloudini::CompressionOption::NONE;
+      encoding_info.later_compression = Cloudini::CompressionOption::ZSTD;
     }
 
     cloudini_ros::convertPointCloud2ToCompressedCloud(
-        pc_info, encoding_info, compressed_dds_msg, &encoders[msg.channel->id], refine_resolutions_);
+        pc_info, encoding_info, compressed_dds_msg, &encoders[msg.channel->id], refine_resolutions_,
+        lidar_model_ ? 2 : 0);
 
     // copy pointers to compressed_dds_msg
     new_msg.data = reinterpret_cast<const std::byte*>(compressed_dds_msg.data());
@@ -273,10 +392,11 @@ void McapConverter::decodePointClouds(
     throw std::runtime_error("Error opening MCAP file for writing: " + status.message);
   }
 
+  findOtherFormats();
   duplicateSchemasAndChannels(*reader_, writer, false);
 
   mcap::ReadMessageOptions reader_options;
-  mcap::ProblemCallback problem = [](const mcap::Status&) {};
+  mcap::ProblemCallback problem = reportReadProblem;
 
   std::vector<uint8_t> decoded_cloud;
   std::vector<uint8_t> decoded_dds_msg;
@@ -284,8 +404,8 @@ void McapConverter::decodePointClouds(
   for (const auto& msg : reader_->readMessages(problem, reader_options)) {
     mcap::Message new_msg = msg.message;
     new_msg.channelId = old_to_new_channel_id_.at(msg.channel->id);
-    // default case (not a point cloud)
-    if (msg.schema->name != compressed_schema_name) {
+    // default case (not a point cloud, or not compressed with Cloudini)
+    if (!msg.schema || msg.schema->name != compressed_schema_name || other_format_channels_.contains(msg.channel->id)) {
       auto status = writer.write(new_msg);
       if (!status.ok()) {
         throw std::runtime_error("Error writing message to MCAP file: " + status.message);
@@ -370,6 +490,9 @@ std::map<std::string, float> ParseResolutionProfile(const std::string& profile_o
         resolution = std::stof(resolution_str);
       } catch (const std::invalid_argument&) {
         throw std::runtime_error("Invalid profile (failed conversion to float): " + profile);
+      }
+      if (!std::isfinite(resolution) || resolution < 0.0f) {
+        throw std::runtime_error("Invalid profile (the resolution must be a positive number): " + profile);
       }
     }
     if (field_str == "xyz") {
