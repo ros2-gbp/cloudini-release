@@ -16,10 +16,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
+#include <random>
 
 #include "cloudini_lib/cloudini.hpp"
 #include "cloudini_lib/encoding_utils.hpp"
@@ -196,6 +201,356 @@ TEST(Cloudini, InconsistentPointCloud2IsRejected) {
     const auto info = cloudini_ros::toEncodingInfo(pc_info);
     EXPECT_NO_THROW(cloudini_ros::convertPointCloud2ToCompressedCloud(pc_info, info, output));
   }
+}
+
+// sensor_msgs/PointCloud2 allows padding at the end of each row (row_step > width * point_step).
+TEST(Cloudini, RowPaddingIsRemoved) {
+  constexpr uint32_t kHeight = 4;
+  constexpr uint32_t kWidth = 50;
+  constexpr uint32_t kPointStep = 12;
+
+  // Padding that is, and is not, a multiple of point_step; its bytes are never points.
+  for (const uint32_t padding : {24u, 5u}) {
+    cloudini_ros::RosPointCloud2 pc_info;
+    pc_info.height = kHeight;
+    pc_info.width = kWidth;
+    pc_info.point_step = kPointStep;
+    pc_info.row_step = kWidth * kPointStep + padding;
+    pc_info.fields = {
+        {"x", 0, FieldType::FLOAT32, std::nullopt},
+        {"y", 4, FieldType::FLOAT32, std::nullopt},
+        {"z", 8, FieldType::FLOAT32, std::nullopt}};
+
+    std::vector<uint8_t> padded(pc_info.row_step * kHeight, 0xAB);
+    std::vector<uint8_t> expected(kWidth * kPointStep * kHeight);
+    for (uint32_t row = 0; row < kHeight; ++row) {
+      for (uint32_t col = 0; col < kWidth; ++col) {
+        const float xyz[3] = {static_cast<float>(row), static_cast<float>(col), 0.5f};
+        std::memcpy(padded.data() + row * pc_info.row_step + col * kPointStep, xyz, sizeof(xyz));
+        std::memcpy(expected.data() + (row * kWidth + col) * kPointStep, xyz, sizeof(xyz));
+      }
+    }
+    pc_info.data = ConstBufferView(padded);
+    cloudini_ros::applyResolutionProfile({}, pc_info.fields, 0.001f);
+
+    std::vector<uint8_t> compressed_msg;
+    std::vector<uint8_t> restored_msg;
+    cloudini_ros::convertPointCloud2ToCompressedCloud(pc_info, cloudini_ros::toEncodingInfo(pc_info), compressed_msg);
+    cloudini_ros::convertCompressedCloudToPointCloud2(
+        cloudini_ros::getDeserializedPointCloudMessage(compressed_msg), restored_msg);
+    const auto restored = cloudini_ros::getDeserializedPointCloudMessage(restored_msg);
+
+    EXPECT_EQ(restored.row_step, kWidth * kPointStep);
+    ASSERT_EQ(restored.data.size(), expected.size());
+    EXPECT_EQ(std::memcmp(restored.data.data(), expected.data(), expected.size()), 0) << "padding: " << padding;
+
+    // --viz: every point is distinct, so all of them are kept, and the cloud stays organized
+    cloudini_ros::applyVizLossyPreprocessing(pc_info);
+    EXPECT_EQ(pc_info.width, kWidth);
+    EXPECT_EQ(pc_info.height, kHeight);
+    EXPECT_EQ(pc_info.row_step, kWidth * kPointStep);
+    ASSERT_EQ(pc_info.data.size(), expected.size());
+    EXPECT_EQ(std::memcmp(pc_info.data.data(), expected.data(), expected.size()), 0) << "padding: " << padding;
+  }
+}
+
+namespace {
+struct VizTestPoint {
+  float x, y, z;
+  uint16_t ring;
+  uint16_t intensity;
+};
+
+cloudini_ros::RosPointCloud2 makeVizCloud(const std::vector<VizTestPoint>& points, uint32_t height = 1) {
+  cloudini_ros::RosPointCloud2 pc_info;
+  pc_info.height = height;
+  pc_info.width = static_cast<uint32_t>(points.size()) / height;
+  pc_info.point_step = sizeof(VizTestPoint);
+  pc_info.row_step = pc_info.width * pc_info.point_step;
+  pc_info.fields = {
+      {"x", 0, FieldType::FLOAT32, 0.001f},
+      {"y", 4, FieldType::FLOAT32, 0.001f},
+      {"z", 8, FieldType::FLOAT32, 0.001f},
+      {"ring", 12, FieldType::UINT16, std::nullopt},
+      {"intensity", 14, FieldType::UINT16, std::nullopt}};
+  const auto* bytes = reinterpret_cast<const uint8_t*>(points.data());
+  pc_info.owned_data.assign(bytes, bytes + points.size() * sizeof(VizTestPoint));
+  pc_info.data = ConstBufferView(pc_info.owned_data.data(), pc_info.owned_data.size());
+  return pc_info;
+}
+
+size_t encodedCloudSize(const cloudini_ros::RosPointCloud2& pc_info) {
+  std::vector<uint8_t> msg;
+  cloudini_ros::convertPointCloud2ToCompressedCloud(pc_info, cloudini_ros::toEncodingInfo(pc_info), msg);
+  return msg.size();
+}
+
+// 1000 firings of 32 lasers, stored firing by firing: each laser sees a surface at its own distance. A laser has
+// no return for 20 firings at a time, 1 time out of 9: a point at `missing` (e.g. the sensor position).
+std::vector<VizTestPoint> makeFiringGrid(float missing) {
+  std::mt19937 rng(42);
+  std::normal_distribution<float> noise(0.0f, 0.005f);
+  std::array<float, 32> distance;
+  std::array<bool, 32> no_return;
+  for (float& d : distance) {
+    d = 5.0f + 0.1f * static_cast<float>(rng() % 200);
+  }
+  std::vector<VizTestPoint> points;
+  for (int firing = 0; firing < 1000; ++firing) {
+    const float azimuth = static_cast<float>(firing) * 0.00628f;
+    if (firing % 20 == 0) {
+      std::generate(no_return.begin(), no_return.end(), [&] { return rng() % 9 == 0; });
+    }
+    for (int laser = 0; laser < 32; ++laser) {
+      VizTestPoint p{missing, missing, missing, static_cast<uint16_t>(laser), 0};
+      if (!no_return[laser]) {
+        const float elevation = (static_cast<float>(laser) - 16.0f) * 0.02f;
+        const float range = distance[laser] + noise(rng);
+        p.x = range * std::cos(elevation) * std::cos(azimuth);
+        p.y = range * std::cos(elevation) * std::sin(azimuth);
+        p.z = range * std::sin(elevation);
+        p.intensity = static_cast<uint16_t>(rng() % 64);
+      }
+      points.push_back(p);
+    }
+  }
+  return points;
+}
+
+// 8000 points in different voxels
+std::vector<VizTestPoint> makeUniquePoints() {
+  std::mt19937 rng(42);
+  std::vector<VizTestPoint> points;
+  VizTestPoint p{0, 0, 0, 0, 0};
+  for (int i = 0; i < 8000; ++i) {
+    p.x += 0.002f + 0.001f * static_cast<float>(rng() % 50);
+    p.y = 0.001f * static_cast<float>(rng() % 1000);
+    p.intensity = static_cast<uint16_t>(rng() % 256);
+    points.push_back(p);
+  }
+  return points;
+}
+
+// Every point 4 times, the copies with another intensity
+std::vector<VizTestPoint> repeatPoints(const std::vector<VizTestPoint>& unique) {
+  std::mt19937 rng(43);
+  std::vector<VizTestPoint> points;
+  for (const auto& point : unique) {
+    points.push_back(point);
+    for (int copy = 0; copy < 3; ++copy) {
+      points.push_back(point);
+      points.back().intensity = static_cast<uint16_t>(rng() % 256);
+    }
+  }
+  return points;
+}
+}  // namespace
+
+// Removing the missing returns of a complete firing grid breaks its period: the encoded cloud gets larger.
+TEST(Cloudini, VizKeepsPointsOfFiringGrid) {
+  for (const float missing : {0.25f, std::numeric_limits<float>::quiet_NaN()}) {
+    const auto points = makeFiringGrid(missing);
+    const auto original = makeVizCloud(points);
+
+    std::vector<VizTestPoint> without_missing;
+    std::copy_if(points.begin(), points.end(), std::back_inserter(without_missing), [](const auto& p) {
+      return p.x != 0.25f && !std::isnan(p.x);
+    });
+    ASSERT_LT(without_missing.size(), points.size());
+    ASSERT_GT(encodedCloudSize(makeVizCloud(without_missing)), encodedCloudSize(original) * 1.05);
+
+    auto processed = original;
+    cloudini_ros::applyVizLossyPreprocessing(processed);
+    EXPECT_EQ(processed.width, original.width);
+    EXPECT_EQ(processed.data.size(), original.data.size());
+    EXPECT_LE(encodedCloudSize(processed), encodedCloudSize(original));
+  }
+}
+
+// The duplicates cost more than they help
+TEST(Cloudini, VizRemovesDuplicates) {
+  const auto unique = makeUniquePoints();
+  const auto points = repeatPoints(unique);
+  for (const uint32_t height : {1u, 32u}) {
+    const auto original = makeVizCloud(points, height);
+    auto processed = original;
+    cloudini_ros::applyVizLossyPreprocessing(processed);
+    EXPECT_EQ(processed.height, 1u);
+    ASSERT_EQ(processed.width, unique.size());
+    EXPECT_EQ(processed.data.size(), unique.size() * sizeof(VizTestPoint));
+    EXPECT_EQ(std::memcmp(processed.data.data(), unique.data(), processed.data.size()), 0);  // the first ones, in order
+    EXPECT_LT(encodedCloudSize(processed), encodedCloudSize(original));
+  }
+}
+
+// With a state, the decision of one cloud holds for the next 15
+// With the lidar model the decision is taken with the model, on the whole cloud
+TEST(Cloudini, VizDecidesWithTheLidarModel) {
+  cloudini_ros::VizPreprocessingState state;
+  state.lidar_model = 2;
+  const auto unique = makeUniquePoints();
+  auto duplicates = makeVizCloud(repeatPoints(unique));
+  cloudini_ros::applyVizLossyPreprocessing(duplicates, &state);
+  EXPECT_EQ(duplicates.width, unique.size());  // the duplicates cost more than they help, also with the model
+
+  state = {};
+  state.lidar_model = 2;
+  const auto original = makeVizCloud(makeFiringGrid(0.25f));
+  auto grid = original;
+  cloudini_ros::applyVizLossyPreprocessing(grid, &state);
+  // whatever it decides for a grid, the cloud is not larger with the model than without the preprocessing
+  const auto with_model = [](const cloudini_ros::RosPointCloud2& cloud) {
+    Cloudini::PointcloudEncoderCache encoder;
+    std::vector<uint8_t> msg;
+    for (int pass = 0; pass < 2; ++pass) {  // the second cloud of the encoder, as in a stream
+      cloudini_ros::convertPointCloud2ToCompressedCloud(
+          cloud, cloudini_ros::toEncodingInfo(cloud), msg, &encoder, /*refine_resolutions=*/true, /*lidar_model=*/2);
+    }
+    return msg.size();
+  };
+  EXPECT_LE(with_model(grid), with_model(original));
+}
+
+TEST(Cloudini, VizStateReusesDecision) {
+  const auto grid = makeVizCloud(makeFiringGrid(0.25f));
+  const auto unique = makeUniquePoints();
+  const auto repeated = makeVizCloud(repeatPoints(unique));
+  cloudini_ros::VizPreprocessingState state;
+
+  auto cloud = grid;
+  cloudini_ros::applyVizLossyPreprocessing(cloud, &state);
+  EXPECT_EQ(cloud.width, grid.width);
+  for (int i = 1; i < 32; ++i) {
+    cloud = repeated;
+    cloudini_ros::applyVizLossyPreprocessing(cloud, &state);
+    ASSERT_EQ(cloud.width, i < 16 ? repeated.width : unique.size()) << i;
+  }
+}
+
+// A cloud without any point to keep says nothing about the next ones: they are not flattened because of it.
+TEST(Cloudini, VizDoesNotDecideOnACloudWithoutPoints) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const auto points = makeFiringGrid(0.25f);
+  const auto grid = makeVizCloud(points, 1000);
+  const auto empty = makeVizCloud(std::vector<VizTestPoint>(points.size(), {nan, nan, nan, 0, 0}), 1000);
+  cloudini_ros::VizPreprocessingState state;
+  for (int i = 0; i < 40; ++i) {
+    const bool no_points = i < 2 || i == 18;  // on the first decision, and on the second one
+    auto cloud = no_points ? empty : grid;
+    cloudini_ros::applyVizLossyPreprocessing(cloud, &state);
+    if (!no_points) {
+      ASSERT_EQ(cloud.width, grid.width) << i;
+      ASSERT_EQ(cloud.height, grid.height) << i;
+    }
+  }
+}
+
+// PointField::count > 1: every element must be encoded, and the decoded message must have the same fields
+TEST(Cloudini, ArrayFieldsRoundTrip) {
+  constexpr uint32_t kWidth = 200;
+  constexpr uint32_t kPointStep = 40;
+  struct Field {
+    std::string name;
+    uint32_t offset;
+    FieldType type;
+    uint32_t count;
+  };
+  const std::vector<Field> fields = {{"x", 0, FieldType::FLOAT32, 1},    {"y", 4, FieldType::FLOAT32, 1},
+                                     {"z", 8, FieldType::FLOAT32, 1},    {"normal", 12, FieldType::FLOAT32, 3},
+                                     {"echo", 24, FieldType::UINT16, 4}, {"tag", 32, FieldType::UINT8, 8}};
+
+  std::vector<uint8_t> points(kWidth * kPointStep);
+  for (uint32_t i = 0; i < kWidth; ++i) {
+    uint8_t* point = points.data() + i * kPointStep;
+    const float f = static_cast<float>(i);
+    const float floats[6] = {f, f + 1, f + 2, -f - 1, 2 * f, 7};  // integers: exact also with a resolution
+    std::memcpy(point, floats, sizeof(floats));
+    for (uint32_t k = 0; k < 4; ++k) {
+      const auto value = static_cast<uint16_t>(i * 7 + k * 1000);
+      std::memcpy(point + 24 + 2 * k, &value, sizeof(value));
+    }
+    for (uint32_t k = 0; k < 8; ++k) {
+      point[32 + k] = static_cast<uint8_t>(i + 13 * k);
+    }
+  }
+
+  std::vector<uint8_t> msg;
+  nanocdr::Encoder cdr({}, msg);
+  cdr.encode(int32_t{12});
+  cdr.encode(uint32_t{34});
+  cdr.encode(std::string("lidar"));
+  cdr.encode(uint32_t{1});
+  cdr.encode(kWidth);
+  cdr.encode(static_cast<uint32_t>(fields.size()));
+  for (const auto& field : fields) {
+    cdr.encode(field.name);
+    cdr.encode(field.offset);
+    cdr.encode(static_cast<uint8_t>(field.type));
+    cdr.encode(field.count);
+  }
+  cdr.encode(false);
+  cdr.encode(kPointStep);
+  cdr.encode(kWidth * kPointStep);
+  cdr.encode(static_cast<uint32_t>(points.size()));
+  msg.insert(msg.end(), points.begin(), points.end());
+  cdr.encode(true);
+
+  for (const int version : {4, 5, 6}) {
+    auto pc_info = cloudini_ros::getDeserializedPointCloudMessage(msg);
+    ASSERT_EQ(pc_info.fields.size(), 18u);
+    EXPECT_EQ(pc_info.fields[5].name, "normal[2]");
+    EXPECT_EQ(pc_info.fields[5].offset, 20u);
+    cloudini_ros::applyResolutionProfile({}, pc_info.fields, 0.001f);
+    auto info = cloudini_ros::toEncodingInfo(pc_info);
+    info.version = static_cast<uint8_t>(version);
+
+    std::vector<uint8_t> compressed;
+    std::vector<uint8_t> restored;
+    cloudini_ros::convertPointCloud2ToCompressedCloud(pc_info, info, compressed);
+    cloudini_ros::convertCompressedCloudToPointCloud2(
+        cloudini_ros::getDeserializedPointCloudMessage(compressed), restored);
+    EXPECT_EQ(restored, msg) << "version " << version;
+  }
+
+  // the name of the array in a profile applies to all its elements
+  auto pc_info = cloudini_ros::getDeserializedPointCloudMessage(msg);
+  cloudini_ros::applyResolutionProfile({{"tag", 0.0f}, {"normal", 0.5f}}, pc_info.fields, 0.001f);
+  ASSERT_EQ(pc_info.fields.size(), 10u);
+  EXPECT_EQ(pc_info.fields[2].resolution, 0.001f);
+  EXPECT_EQ(pc_info.fields[3].resolution, 0.5f);
+  EXPECT_EQ(pc_info.fields[5].resolution, 0.5f);
+}
+
+// Some drivers do not fill `count` correctly: these clouds must be encoded as before
+TEST(Cloudini, WrongFieldCountIsIgnored) {
+  const std::vector<PointField> original = {
+      {"x", 0, FieldType::FLOAT32, std::nullopt},
+      {"id", 4, FieldType::UINT16, std::nullopt},
+      {"other", 6, static_cast<FieldType>(42), std::nullopt}};
+  constexpr uint32_t kMax = std::numeric_limits<uint32_t>::max();
+  auto fields = original;
+  ExpandArrayFields(fields, {0, 0, 0}, 8);
+  EXPECT_EQ(fields, original);
+  ExpandArrayFields(fields, {kMax, kMax, kMax}, 8);  // no space: next field, end of the point, unknown type
+  EXPECT_EQ(fields, original);
+  EXPECT_THROW(ExpandArrayFields(fields, {1}, 8), std::runtime_error);
+
+  // a corrupted message must not allocate billions of fields
+  std::vector<PointField> huge = {{"a", 0, FieldType::UINT8, std::nullopt}};
+  EXPECT_THROW(ExpandArrayFields(huge, {kMax}, kMax), std::runtime_error);
+
+  // names that look like elements, but are not
+  std::vector<PointField> names = {
+      {"a", 0, FieldType::UINT8, std::nullopt},
+      {"a[1]", 2, FieldType::UINT8, std::nullopt},
+      {"[1]", 3, FieldType::UINT8, std::nullopt},
+      {"b[]", 4, FieldType::UINT8, std::nullopt}};
+  const auto before = names;
+  EXPECT_EQ(JoinArrayFields(names), std::vector<uint32_t>(4, 1));
+  EXPECT_EQ(names, before);
+  EXPECT_EQ(arrayFieldName("a[12]"), "a");
+  EXPECT_EQ(arrayFieldName("[1]"), "[1]");
+  EXPECT_EQ(arrayFieldName("b[]"), "b[]");
 }
 
 // The encoder itself must refuse a field that does not fit in point_step,

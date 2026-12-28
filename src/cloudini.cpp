@@ -16,10 +16,6 @@
 
 #include "cloudini_lib/cloudini.hpp"
 
-#if defined(__SSE4_1__)
-#include <immintrin.h>
-#endif
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -35,6 +31,7 @@
 #include "cloudini_lib/encoding_utils.hpp"
 #include "cloudini_lib/yaml_parser.hpp"
 #include "codec_common.hpp"
+#include "simd.hpp"
 #include "v4_codec.hpp"
 #include "v5_codec.hpp"
 #include "v6_codec.hpp"
@@ -336,7 +333,7 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
   bool all_integers = true;
   bool any_value = false;
   size_t first = 0;
-#if defined(__SSE4_1__)
+#if defined(CLOUDINI_SSE41)
   // FLOAT32, 4 values per step: the same answers as the loop below (an infinity returns `resolution`
   // wherever it is, so the order of the checks does not matter).
   if (field.type == FieldType::FLOAT32) {
@@ -394,30 +391,78 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
   uint64_t gcd = 0;
   double gcd_value = 0.0;
   double inv_gcd = 0.0;
-  for (size_t i = 0; i < points; ++i) {
-    const double value = value_at(i);
-    if (std::isnan(value)) {
-      continue;
+#if defined(CLOUDINI_SSE41)
+  // FLOAT32, 4 values per step while they are all multiples of the divisor found so far: the arithmetic of the
+  // loop below. Returns the first value it has not handled; the loop takes over there, at a group with a NaN, a
+  // value out of range or a new divisor.
+  auto skip_multiples = [&](size_t i) {
+    const __m128d abs_mask = _mm_castsi128_pd(_mm_set1_epi64x(std::numeric_limits<int64_t>::max()));
+    const __m128d inv_res = _mm_set1_pd(inv_resolution), limit = _mm_set1_pd(9.0e15);
+    const __m128d g = _mm_set1_pd(gcd_value), inv_g = _mm_set1_pd(inv_gcd);
+    __m128d largest_value = _mm_setzero_pd(), largest_quantized = _mm_setzero_pd();
+    const uint8_t* p = cloud_data.data() + i * point_step + field.offset;
+    for (; i + 4 <= points; i += 4, p += 4 * point_step) {
+      float f0, f1, f2, f3;
+      memcpy(&f0, p, sizeof(float));
+      memcpy(&f1, p + point_step, sizeof(float));
+      memcpy(&f2, p + 2 * point_step, sizeof(float));
+      memcpy(&f3, p + 3 * point_step, sizeof(float));
+      const __m128d v[2] = {
+          _mm_and_pd(_mm_cvtps_pd(_mm_setr_ps(f0, f1, 0.0F, 0.0F)), abs_mask),
+          _mm_and_pd(_mm_cvtps_pd(_mm_setr_ps(f2, f3, 0.0F, 0.0F)), abs_mask)};
+      __m128d q[2], ok = _mm_castsi128_pd(_mm_set1_epi32(-1));
+      for (int k = 0; k < 2; ++k) {
+        q[k] = _mm_round_pd(_mm_mul_pd(v[k], inv_res), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128d steps = _mm_round_pd(_mm_mul_pd(q[k], inv_g), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        // false for NaN and infinity
+        ok = _mm_and_pd(ok, _mm_and_pd(_mm_cmplt_pd(q[k], limit), _mm_cmpeq_pd(_mm_mul_pd(steps, g), q[k])));
+      }
+      if (_mm_movemask_pd(ok) != 3) {
+        break;
+      }
+      largest_value = _mm_max_pd(largest_value, _mm_max_pd(v[0], v[1]));
+      largest_quantized = _mm_max_pd(largest_quantized, _mm_max_pd(q[0], q[1]));
     }
-    if (!std::isfinite(value)) {
-      return resolution;
+    auto fold = [](double current, __m128d lanes) {
+      return std::max({current, _mm_cvtsd_f64(lanes), _mm_cvtsd_f64(_mm_unpackhi_pd(lanes, lanes))});
+    };
+    max_abs_value = fold(max_abs_value, largest_value);
+    max_quantized = fold(max_quantized, largest_quantized);
+    return i;
+  };
+#endif
+  size_t i = 0;
+  while (i < points) {
+#if defined(CLOUDINI_SSE41)
+    if (gcd != 0 && field.type == FieldType::FLOAT32) {
+      i = skip_multiples(i);
     }
-    const double quantized = std::fabs(std::nearbyint(value * inv_resolution));
-    if (quantized >= 9.0e15) {  // beyond the exact integers of a double
-      return resolution;
+#endif
+    for (const size_t end = std::min(points, i + 4); i < end; ++i) {
+      const double value = value_at(i);
+      if (std::isnan(value)) {
+        continue;
+      }
+      if (!std::isfinite(value)) {
+        return resolution;
+      }
+      const double quantized = std::fabs(std::nearbyint(value * inv_resolution));
+      if (quantized >= 9.0e15) {  // beyond the exact integers of a double
+        return resolution;
+      }
+      max_abs_value = std::max(max_abs_value, std::fabs(value));
+      max_quantized = std::max(max_quantized, quantized);
+      // cheap divisibility test first; a real gcd only when it fails
+      if (gcd != 0 && std::nearbyint(quantized * inv_gcd) * gcd_value == quantized) {
+        continue;
+      }
+      gcd = std::gcd(gcd, static_cast<uint64_t>(quantized));
+      if (gcd == 1) {
+        return resolution;
+      }
+      gcd_value = static_cast<double>(gcd);
+      inv_gcd = 1.0 / gcd_value;
     }
-    max_abs_value = std::max(max_abs_value, std::fabs(value));
-    max_quantized = std::max(max_quantized, quantized);
-    // cheap divisibility test first; a real gcd only when it fails
-    if (gcd != 0 && std::nearbyint(quantized * inv_gcd) * gcd_value == quantized) {
-      continue;
-    }
-    gcd = std::gcd(gcd, static_cast<uint64_t>(quantized));
-    if (gcd == 1) {
-      return resolution;
-    }
-    gcd_value = static_cast<double>(gcd);
-    inv_gcd = 1.0 / gcd_value;
   }
   if (gcd <= 1) {
     return resolution;
@@ -483,6 +528,68 @@ float refinedResolution(const PointField& field, float resolution, ConstBufferVi
 }
 
 }  // namespace
+
+void ExpandArrayFields(std::vector<PointField>& fields, const std::vector<uint32_t>& counts, uint32_t point_step) {
+  if (fields.size() != counts.size()) {
+    throw std::runtime_error("ExpandArrayFields: fields and counts must have the same size");
+  }
+  if (std::all_of(counts.begin(), counts.end(), [](uint32_t count) { return count <= 1; })) {
+    return;
+  }
+  // The header stores the number of fields as uint16. Checked before adding each element: the counts of a
+  // corrupted message can be huge.
+  constexpr size_t kMaxFields = std::numeric_limits<uint16_t>::max();
+  auto check_size = [](size_t size) {
+    if (size > kMaxFields) {
+      throw std::runtime_error("ExpandArrayFields: too many elements in the fields");
+    }
+  };
+  check_size(fields.size());
+  std::vector<PointField> expanded;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const PointField& first = fields[i];
+    expanded.push_back(first);
+    const auto element_size = static_cast<uint64_t>(SizeOf(first.type));
+    if (counts[i] <= 1 || element_size == 0) {  // 0: unknown type
+      continue;
+    }
+    uint64_t end = point_step;
+    for (const auto& other : fields) {
+      if (other.offset > first.offset) {
+        end = std::min<uint64_t>(end, other.offset);
+      }
+    }
+    for (uint32_t k = 1; k < counts[i] && first.offset + (k + uint64_t{1}) * element_size <= end; ++k) {
+      PointField element = first;
+      element.name += "[" + std::to_string(k) + "]";
+      element.offset += static_cast<uint32_t>(k * element_size);
+      expanded.push_back(std::move(element));
+      check_size(expanded.size());
+    }
+  }
+  fields = std::move(expanded);
+}
+
+std::vector<uint32_t> JoinArrayFields(std::vector<PointField>& fields) {
+  std::vector<PointField> joined;
+  std::vector<uint32_t> counts;
+  for (auto& field : fields) {
+    if (!joined.empty()) {
+      const PointField& first = joined.back();
+      const uint32_t index = counts.back();
+      if (field.type == first.type &&
+          field.offset == first.offset + uint64_t{index} * static_cast<uint64_t>(SizeOf(first.type)) &&
+          field.name == first.name + "[" + std::to_string(index) + "]") {
+        ++counts.back();
+        continue;
+      }
+    }
+    joined.push_back(std::move(field));
+    counts.push_back(1);
+  }
+  fields = std::move(joined);
+  return counts;
+}
 
 void RefineResolutionsToData(EncodingInfo& info, ConstBufferView cloud_data) {
   if (info.encoding_opt != EncodingOptions::LOSSY || info.point_step == 0) {
@@ -676,6 +783,7 @@ PointcloudEncoder::PointcloudEncoder(const EncodingInfo& info) : info_(info) {
         "PointcloudEncoder: unsupported encoding version " + std::to_string(info_.version) + " (valid: 2 to " +
         std::to_string(kMaxEncodingVersion) + ")");
   }
+  info_.version = std::min<uint8_t>(info_.version, 6);  // 7 only with the lidar model: see setLidarModel
   // The field encoders read SizeOf(type) bytes at field.offset inside every point:
   // a field that does not fit in point_step would read past the end of the cloud.
   for (const auto& field : info_.fields) {
@@ -704,20 +812,46 @@ void PointcloudEncoder::setCloudSize(uint32_t width, uint32_t height) {
   EncodeHeader(info_, header_);
 }
 
+void PointcloudEncoder::setLidarModel(int level) {
+  if (level < 0 || level > 2) {
+    throw std::runtime_error("PointcloudEncoder: the lidar model level must be 0, 1 or 2");
+  }
+  if (level == (v6_state_ ? v6_state_->lidar_model : 0)) {
+    return;
+  }
+  if (info_.version < 6) {
+    throw std::runtime_error("PointcloudEncoder: the lidar model needs encoding version 6");
+  }
+  v6_state_ = std::make_unique<detail::V6EncoderState>();
+  v6_state_->lidar_model = level;
+  info_.version = level > 0 ? 7 : 6;  // older decoders then report the version, not a malformed cloud
+  header_.clear();
+  EncodeHeader(info_, header_);
+}
+
 PointcloudEncoder& PointcloudEncoderCache::get(const EncodingInfo& info) {
+  return get(info, 0);
+}
+
+PointcloudEncoder& PointcloudEncoderCache::get(const EncodingInfo& info, int lidar_model) {
   if (encoder_) {
     const EncodingInfo& current = encoder_->getEncodingInfo();
     EncodingInfo resized = info;
     resized.width = current.width;
     resized.height = current.height;
-    // operator== compares fields, sizes and options, not the version, the configuration or the threading
-    if (resized == current && info.version == current.version && info.encoding_config == current.encoding_config &&
+    // operator== compares fields, sizes and options, not the version, the configuration, the later compression or the
+    // threading. Version 7 is 6 with the lidar model, which is set below; the constructor rejects newer ones.
+    if (resized == current && info.version <= kMaxEncodingVersion &&
+        std::min<int>(info.version, 6) == std::min<int>(current.version, 6) &&
+        info.encoding_config == current.encoding_config && info.later_compression == current.later_compression &&
         info.use_threads == current.use_threads) {
       encoder_->setCloudSize(info.width, info.height);
+      encoder_->setLidarModel(lidar_model);
       return *encoder_;
     }
   }
   encoder_ = std::make_unique<PointcloudEncoder>(info);
+  encoder_->setLidarModel(lidar_model);
   return *encoder_;
 }
 
@@ -967,6 +1101,7 @@ void PointcloudDecoder::decode(const EncodingInfo& info, ConstBufferView compres
 void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView compressed_data, BufferView output) {
   // read the header
   updateDecoders(info);
+  detail::V6DecoderState v6_state;  // from chunk to chunk of this cloud
 
   // check if the first bytes are the magic header. if they are, skip them
   if (compressed_data.size() >= static_cast<size_t>(kMagicHeaderLength) &&
@@ -987,7 +1122,7 @@ void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView com
       }
       ConstBufferView chunk_view(compressed_data.data(), chunk_size);
       const size_t points_in_chunk = std::min(points_remaining, detail::kPointsPerChunk);
-      decodeChunk(info, chunk_view, output, points_in_chunk);
+      decodeChunk(info, v6_state, chunk_view, output, points_in_chunk);
       compressed_data.trim_front(chunk_size);
       points_remaining -= points_in_chunk;
     }
@@ -995,12 +1130,13 @@ void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView com
       throw std::runtime_error("Encoded data ended before all declared points were decoded");
     }
   } else {
-    decodeChunk(info, compressed_data, output, /*expected_points=*/0);
+    decodeChunk(info, v6_state, compressed_data, output, /*expected_points=*/0);
   }
 }
 
 void PointcloudDecoder::decodeChunk(
-    const EncodingInfo& info, ConstBufferView chunk_data, BufferView& output_buffer, size_t expected_points) {
+    const EncodingInfo& info, detail::V6DecoderState& v6_state, ConstBufferView chunk_data, BufferView& output_buffer,
+    size_t expected_points) {
   const size_t points_in_chunk =
       expected_points != 0 ? expected_points : static_cast<size_t>(info.width) * static_cast<size_t>(info.height);
   const size_t max_decompressed_size =
@@ -1012,7 +1148,7 @@ void PointcloudDecoder::decodeChunk(
       detail::DecompressChunk(info.compression_opt, chunk_data, decompressed_buffer_, max_decompressed_size);
 
   if (detail::UsesV6Codec(info)) {
-    detail::DecodeV6Stage1Chunk(info, decoders_, encoded_view, output_buffer, expected_points);
+    detail::DecodeV6Stage1Chunk(info, decoders_, v6_state, encoded_view, output_buffer, expected_points);
   } else if (detail::UsesV5Codec(info)) {
     detail::DecodeV5Stage1Chunk(info, decoders_, encoded_view, output_buffer, expected_points);
   } else {
